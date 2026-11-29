@@ -1,0 +1,195 @@
+name: Agent build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "instructions/**.md"
+      - "!instructions/README.md"
+  workflow_dispatch:
+    inputs:
+      instruction:
+        description: "Instruction file to (re)run, e.g. instructions/001-add-login.md"
+        required: true
+        type: string
+
+# One instruction run at a time. "queue: max" keeps waiting runs instead of dropping them.
+concurrency:
+  group: agent-build
+  cancel-in-progress: false
+  queue: max
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      files: ${{ steps.find.outputs.files }}
+      base: ${{ steps.find.outputs.base }}
+    steps:
+      - name: Check who pushed
+        env:
+          ALLOWED: ${{ vars.ALLOWED_ACTORS }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          if [ -n "$ALLOWED" ] && ! printf '%s' "$ALLOWED" | tr -d ' ' | tr ',' '\n' | grep -qxF -- "$ACTOR"; then
+            echo "::error::$ACTOR is not listed in the ALLOWED_ACTORS variable"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Find instruction files
+        id: find
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          MANUAL: ${{ inputs.instruction }}
+        run: bash ci/find-instructions.sh
+
+  code:
+    needs: prepare
+    if: needs.prepare.outputs.files != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      has_changes: ${{ steps.patch.outputs.has_changes }}
+      sha256: ${{ steps.patch.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.base }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Install Claude Code
+        env:
+          VERSION: ${{ vars.CLAUDE_CODE_VERSION || '2.1.332' }}
+        run: npm install -g "@anthropic-ai/claude-code@$VERSION"
+
+      # This is the only job that sees the Claude credential. It has no
+      # Docker Hub or Render secrets and cannot write to the repository.
+      - name: Run Claude Code
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL }}
+          MAX_BUDGET_USD: ${{ vars.CLAUDE_MAX_BUDGET_USD }}
+          FILES: ${{ needs.prepare.outputs.files }}
+        run: bash ci/run-claude.sh
+
+      - name: Package the changes
+        id: patch
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: bash ci/make-patch.sh
+
+      - uses: actions/upload-artifact@v7
+        if: steps.patch.outputs.has_changes == 'true'
+        with:
+          name: change
+          path: ${{ runner.temp }}/out/
+          retention-days: 7
+
+  # Runs the generated code. Deliberately has no secrets.
+  verify:
+    needs: [prepare, code]
+    if: needs.code.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.base }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: change
+          path: ${{ runner.temp }}/out
+
+      - name: Apply the patch
+        env:
+          EXPECTED: ${{ needs.code.outputs.sha256 }}
+        run: bash ci/apply-patch.sh
+
+      - name: Test, build and smoke test
+        env:
+          HEALTH_PATH: ${{ vars.HEALTH_PATH }}
+        run: bash ci/verify.sh
+
+  publish:
+    needs: [prepare, code, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      sha: ${{ steps.publish.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.base }}
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: change
+          path: ${{ runner.temp }}/out
+
+      - name: Apply the patch
+        env:
+          EXPECTED: ${{ needs.code.outputs.sha256 }}
+        run: bash ci/apply-patch.sh
+
+      - name: Commit to main or open a pull request
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTO_DEPLOY: ${{ vars.AUTO_DEPLOY }}
+          FILES: ${{ needs.prepare.outputs.files }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash ci/publish.sh
+
+  # Only for AUTO_DEPLOY: a push made with GITHUB_TOKEN does not start deploy.yml by itself.
+  deploy:
+    needs: publish
+    if: vars.AUTO_DEPLOY == 'true' && needs.publish.outputs.sha != ''
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      ref: ${{ needs.publish.outputs.sha }}
+    secrets: inherit
+
+  report-failure:
+    needs: [prepare, code, verify, publish]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FILES: ${{ needs.prepare.outputs.files }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue create \
+            --title "Agent build failed (run ${{ github.run_id }})" \
+            --body "$(printf 'Instructions: %s\n\nLogs: %s\n' "${FILES:-unknown}" "$RUN_URL")"
