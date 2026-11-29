@@ -16,13 +16,11 @@ git diff --cached --binary --no-renames > "$out/change.patch"
 # Stop if a credential ended up in the output.
 # (Diff to a file first: piping into "grep -q" can hide a match under pipefail.)
 git diff --cached --text --no-renames > "$RUNNER_TEMP/plain.diff"
-for secret in "${ANTHROPIC_API_KEY:-}" "${CLAUDE_CODE_OAUTH_TOKEN:-}"; do
-  [ -n "$secret" ] || continue
-  if grep -qF -- "$secret" "$RUNNER_TEMP/plain.diff" "$out/summary.md"; then
-    echo "::error::A Claude credential appears in the output. Aborting."
-    exit 1
-  fi
-done
+secret="${ANTHROPIC_FOUNDRY_API_KEY:-}"
+if [ -n "$secret" ] && grep -qF -- "$secret" "$RUNNER_TEMP/plain.diff" "$out/summary.md"; then
+  echo "::error::The Foundry API key appears in the output. Aborting."
+  exit 1
+fi
 
 {
   echo "has_changes=true"
