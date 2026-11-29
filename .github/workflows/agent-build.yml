@@ -59,6 +59,9 @@ jobs:
     if: needs.prepare.outputs.files != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # only used for Entra ID sign-in to Azure
     outputs:
       has_changes: ${{ steps.patch.outputs.has_changes }}
       sha256: ${{ steps.patch.outputs.sha256 }}
@@ -77,13 +80,25 @@ jobs:
           VERSION: ${{ vars.CLAUDE_CODE_VERSION || '2.1.332' }}
         run: npm install -g "@anthropic-ai/claude-code@$VERSION"
 
-      # This is the only job that sees the Claude credential. It has no
+      # Entra ID sign-in, used when AZURE_CLIENT_ID is set. Keep it right before
+      # the Claude step: the GitHub sign-in assertion is short-lived.
+      - name: Sign in to Azure
+        if: vars.AZURE_CLIENT_ID != ''
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      # This is the only job that can reach the model. It has no
       # Docker Hub or Render secrets and cannot write to the repository.
       - name: Run Claude Code
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL }}
+          ANTHROPIC_FOUNDRY_API_KEY: ${{ secrets.ANTHROPIC_FOUNDRY_API_KEY }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          FOUNDRY_RESOURCE: ${{ vars.FOUNDRY_RESOURCE }}
+          FOUNDRY_MODEL: ${{ vars.FOUNDRY_MODEL }}
+          FOUNDRY_SMALL_MODEL: ${{ vars.FOUNDRY_SMALL_MODEL }}
           MAX_BUDGET_USD: ${{ vars.CLAUDE_MAX_BUDGET_USD }}
           FILES: ${{ needs.prepare.outputs.files }}
         run: bash ci/run-claude.sh
@@ -91,8 +106,7 @@ jobs:
       - name: Package the changes
         id: patch
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_FOUNDRY_API_KEY: ${{ secrets.ANTHROPIC_FOUNDRY_API_KEY }}
         run: bash ci/make-patch.sh
 
       - uses: actions/upload-artifact@v7

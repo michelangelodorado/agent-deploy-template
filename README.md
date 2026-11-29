@@ -1,13 +1,13 @@
 # Agent deploy template
 
-An agent pushes an instruction, Claude Code writes the code, GitHub Actions tests it, pushes an image to Docker Hub and redeploys it on Render.
+An agent pushes an instruction, Claude Code (using a Claude deployment in Microsoft Foundry) writes the code, GitHub Actions tests it, pushes an image to Docker Hub and redeploys it on Render.
 
 ## Flow
 
 ```
 instructions/NNN-*.md pushed to main
   -> prepare   check sender, find new instructions
-  -> code      Claude Code edits files           (Claude credential only)
+  -> code      Claude Code edits files           (Foundry access only)
   -> verify    tests, docker build, smoke test   (no secrets)
   -> publish   pull request  (or commit to main if AUTO_DEPLOY=true)
   -> deploy    verify, push image, Render deploy hook with the exact commit tag
@@ -20,6 +20,15 @@ In pull request mode, deploy starts when you merge. Failures open a GitHub issue
 1. Create an empty GitHub repo, for example `agent-deploy-template`.
 2. Push these files to `main`.
 3. In the repo settings, tick **Template repository**.
+
+## Prepare Azure Foundry (once)
+
+1. In the [Microsoft Foundry portal](https://ai.azure.com/), deploy a **Claude** model and note the resource name and deployment name. Name the deployment after the model ID, and pin the model version.
+2. Choose how the workflow signs in:
+   - **API key:** copy it from the resource's **Endpoints and keys** page.
+   - **Entra ID (no stored key):** create an app registration, give it the `Azure AI User` or `Cognitive Services User` role on the resource, and add a federated credential for each app repo. `ci/setup-repo.sh` prints the subject to use.
+
+Claude Code supports Claude models only; other models in Foundry will not work with this template.
 
 ## Start a new app
 
@@ -35,7 +44,11 @@ In pull request mode, deploy starts when you merge. Failures open a GitHub issue
 
 | Name | Type | Required | Purpose |
 |---|---|---|---|
-| `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` | secret | yes, one of them | Claude auth. Set only one. |
+| `FOUNDRY_RESOURCE` | variable | yes | Foundry resource name, not the URL |
+| `FOUNDRY_MODEL` | variable | yes | Claude deployment name |
+| `FOUNDRY_SMALL_MODEL` | variable | no | Haiku deployment for background tasks |
+| `ANTHROPIC_FOUNDRY_API_KEY` | secret | for key auth | Foundry API key. Takes precedence over Entra ID. |
+| `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | variable | for Entra ID | Sign in with GitHub OIDC |
 | `DOCKERHUB_TOKEN` | secret | yes | Push images |
 | `RENDER_DEPLOY_HOOK_URL` | secret | after step 5 | Redeploy |
 | `RENDER_API_KEY` | secret | no | Wait for the deploy result. This key has broad account access. |
@@ -44,8 +57,7 @@ In pull request mode, deploy starts when you merge. Failures open a GitHub issue
 | `AUTO_DEPLOY` | variable | no | `true` commits straight to `main` and deploys |
 | `ALLOWED_ACTORS` | variable | recommended | GitHub logins allowed to start builds, e.g. `me,my-agent[bot]` |
 | `HEALTH_PATH` | variable | no | Default `/healthz` |
-| `CLAUDE_MODEL` | variable | no | Override the model |
-| `CLAUDE_MAX_BUDGET_USD` | variable | no | Spend cap per run (API billing) |
+| `CLAUDE_MAX_BUDGET_USD` | variable | no | Per-run cap on Claude Code's own cost estimate; set Azure budgets too |
 | `CLAUDE_CODE_VERSION` | variable | no | Override the pinned CLI version |
 
 ## Connecting the sending agent

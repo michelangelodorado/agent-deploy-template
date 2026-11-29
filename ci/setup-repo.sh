@@ -22,11 +22,27 @@ else
   gh variable set AUTO_DEPLOY --body false
 fi
 
-read -rp "Claude auth: (1) API key  (2) subscription token [1]: " kind
+read -rp "Azure Foundry resource name (name only, not the URL): " resource
+read -rp "Claude deployment name in Foundry: " model
+gh variable set FOUNDRY_RESOURCE --body "$resource"
+gh variable set FOUNDRY_MODEL --body "$model"
+
+read -rp "Foundry auth: (1) API key  (2) Entra ID, no stored key [1]: " kind
 if [ "$kind" = "2" ]; then
-  gh secret set CLAUDE_CODE_OAUTH_TOKEN
+  read -rp "Entra application (client) ID: " client
+  read -rp "Tenant ID: " tenant
+  read -rp "Subscription ID: " subscription
+  gh variable set AZURE_CLIENT_ID --body "$client"
+  gh variable set AZURE_TENANT_ID --body "$tenant"
+  gh variable set AZURE_SUBSCRIPTION_ID --body "$subscription"
+  prefix=$(gh api "repos/$repo/actions/oidc/customization/sub" --jq '.sub_claim_prefix // empty') || prefix=""
+  echo "In Entra, add a federated credential to that application:"
+  echo "  Issuer:   https://token.actions.githubusercontent.com"
+  echo "  Subject:  ${prefix:-<see repo Settings > Actions > OIDC>}:ref:refs/heads/main"
+  echo "  Audience: api://AzureADTokenExchange"
 else
-  gh secret set ANTHROPIC_API_KEY
+  echo "Foundry API key:"
+  gh secret set ANTHROPIC_FOUNDRY_API_KEY
 fi
 
 echo "Docker Hub access token:"
